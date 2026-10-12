@@ -12,7 +12,8 @@ DEPENDS = "llvm-native clang-native lld-native libxml2-native python3-native zli
 
 SRC_URI = "https://ziglang.org/download/${PV}/zig-${PV}.tar.xz \
            file://0001-fix-zig-wasm2c-path.patch \
-           file://0002-cmake-honor-explicit-llvm-config.patch"
+           file://0002-cmake-honor-explicit-llvm-config.patch \
+           file://0003-cmake-fall-back-to-Os-for-GCC-older-than-12.patch"
 SRC_URI[sha256sum] = "b6c7f1728f043700d6529bac980800792f824256a9d2f1839b3d62beed0b8abd"
 
 S = "${UNPACKDIR}/zig-${PV}"

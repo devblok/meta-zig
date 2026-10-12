@@ -42,6 +42,9 @@ and links LLVM, Clang and LLD statically:
   the native sysroot's `llvm-config` and fail instead of searching PATH.
   Clang/LLD discovery is upstream's, hinted by that `llvm-config`'s library
   directory.
+- Zig 0.17 compiles its bootstrap C (`zig1.c`, `zig2.c`) with `-Oz`, which
+  GCC accepts only since 12. Patch `0003` uses `-Os` instead on older host
+  GCC (e.g. 11.4 on Ubuntu 22.04, still a supported Wrynose host).
 - `zig build` in 0.17 no longer accepts `--global-cache-dir`; `zig.bbclass`
   now exports `ZIG_GLOBAL_CACHE_DIR` instead, which every Zig version reads.
   Recipes that run `zig build` themselves must drop that flag too.

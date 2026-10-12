@@ -1,0 +1,30 @@
+From: devblok <l.praninskas@gmail.com>
+Subject: [PATCH] cmake: Fall back to -Os for GCC older than 12
+
+Zig 0.17 compiles the zig1 and zig2 bootstrap C sources with -Oz, which
+GCC accepts only since release 12. Older host compilers, such as GCC
+11.4 on Ubuntu 22.04, reject it before compiling anything:
+
+  cc1: error: argument to '-O' should be a non-negative integer, 'g',
+  's' or 'fast'
+
+Use -Os, the nearest size optimization, on those compilers.
+
+Upstream-Status: Pending
+---
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -639,6 +639,12 @@ else()
+     # Prevent GCC from spamming false positive `-Waddress-of-packed-member` warnings in 'zig2.c'.
+     # See also 'GCC_BUG_94081_PRESENT' workaround details in 'bootstrap.c'.
+     set(ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS} -Wno-address-of-packed-member")
++
++    # GCC accepts -Oz only since 12; older releases reject it outright.
++    if (CMAKE_C_COMPILER_VERSION VERSION_LESS "12.0")
++      string(REPLACE -Oz -Os ZIG1_COMPILE_FLAGS "${ZIG1_COMPILE_FLAGS}")
++      string(REPLACE -Oz -Os ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS}")
++    endif()
+   endif()
+ endif()
+

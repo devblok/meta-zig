@@ -156,6 +156,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual([p.relative_to(ROOT).as_posix() for p in recipe_patches(ZIG017_RECIPE)], [
             "recipes-devtools/zig/files/0001-fix-zig-wasm2c-path.patch",
             "recipes-devtools/zig/zig-0.17.0/0002-cmake-honor-explicit-llvm-config.patch",
+            "recipes-devtools/zig/zig-0.17.0/0003-cmake-fall-back-to-Os-for-GCC-older-than-12.patch",
         ])
         for patch in recipe_patches(ZIG017_RECIPE) + recipe_patches(ZIG_RECIPE):
             self.assertTrue(patch.is_file(), patch)
@@ -167,6 +168,7 @@ class MetadataTests(unittest.TestCase):
             "https://ziglang.org/download/${PV}/zig-${PV}.tar.xz",
             "file://0001-fix-zig-wasm2c-path.patch",
             "file://0002-cmake-honor-explicit-llvm-config.patch",
+            "file://0003-cmake-fall-back-to-Os-for-GCC-older-than-12.patch",
         ])
         self.assertIn(f'SRC_URI[sha256sum] = "{ZIG017_SHA256}"', text)
         self.assertIn(f"file://LICENSE;md5={ZIG_LICENSE_MD5}", text)
@@ -668,6 +670,7 @@ class Zig017SourceTests(unittest.TestCase):
         self.assertEqual([p.relative_to(ROOT).as_posix() for p in self.patches], [
             "recipes-devtools/zig/files/0001-fix-zig-wasm2c-path.patch",
             "recipes-devtools/zig/zig-0.17.0/0002-cmake-honor-explicit-llvm-config.patch",
+            "recipes-devtools/zig/zig-0.17.0/0003-cmake-fall-back-to-Os-for-GCC-older-than-12.patch",
         ])
         self.assertEqual(hashlib.md5((self.zig / "LICENSE").read_bytes()).hexdigest(),
                          ZIG_LICENSE_MD5)
@@ -676,6 +679,27 @@ class Zig017SourceTests(unittest.TestCase):
         self.assertIn("set(ZIG_VERSION_MINOR 17)", cmake)
         llvm = self.original_modules["cmake/Findllvm.cmake"]
         self.assertIn('VERSION_LESS 22 OR "${LLVM_CONFIG_VERSION}" VERSION_EQUAL 23', llvm)
+
+    def test_bootstrap_flags_follow_host_gcc(self):
+        # Evaluate the patched bootstrap flag block on its own; GCC 11 (Ubuntu
+        # 22.04) rejects -Oz, GCC 12 and newer and Clang keep it.
+        cmake = (self.zig / "CMakeLists.txt").read_text()
+        start = cmake.index("if(MSVC)\n  set(ZIG_WASM2C_COMPILE_FLAGS")
+        block = cmake[start:cmake.index("set(ZIG1_WASM_MODULE", start)]
+        for compiler, version, flag in (("GNU", "11.4.0", "-Os"), ("GNU", "12.1.0", "-Oz"),
+                                        ("GNU", "16.2.1", "-Oz"), ("Clang", "11.0.0", "-Oz")):
+            script = self.directory / f"flags-{compiler}-{version}.cmake"
+            script.write_text(f'set(CMAKE_C_COMPILER_ID "{compiler}")\n'
+                              f'set(CMAKE_C_COMPILER_VERSION "{version}")\n'
+                              'set(ZIG_HOST_TARGET_ARCH "x86_64")\n' + block +
+                              'message(STATUS "ZIG1=${ZIG1_COMPILE_FLAGS}")\n'
+                              'message(STATUS "ZIG2=${ZIG2_COMPILE_FLAGS}")\n')
+            output = run("cmake", "-P", str(script)).stdout
+            flags = re.findall(r"ZIG[12]=(.*)", output)
+            self.assertEqual(len(flags), 2, output)
+            for line in flags:
+                self.assertIn(f" {flag} ", f" {line} ", (compiler, version, line))
+                self.assertNotIn(" -Oz " if flag == "-Os" else " -Os ", f" {line} ")
 
     @unittest.skipUnless(os.environ.get("LLVM22_SOURCE"), "set LLVM22_SOURCE")
     def test_all_backends_equal_zig_requirements(self):
