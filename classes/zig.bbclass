@@ -25,6 +25,9 @@ B ?= "${ZIG_OUT}"
 # Zig cache directories
 ZIG_CACHE_DIR ?= "${WORKDIR}/.zig-cache"
 ZIG_GLOBAL_CACHE_DIR ?= "${TMPDIR}/zig-cache"
+# Zig 0.17's `zig build` no longer accepts --global-cache-dir; every version
+# reads the global cache location from this environment variable instead.
+export ZIG_GLOBAL_CACHE_DIR
 
 # Zig build arguments
 ZIG_BUILD_ARGS ??= ""
@@ -119,7 +122,6 @@ zig_do_compile() {
         --search-prefix ${RECIPE_SYSROOT}/usr \
         --prefix ${ZIG_OUT} \
         --cache-dir ${ZIG_CACHE_DIR} \
-        --global-cache-dir ${ZIG_GLOBAL_CACHE_DIR} \
         -Doptimize=${ZIG_BUILD_MODE} \
         -Dtarget=${ZIG_TARGET} \
         ${@'-Dcpu=' + d.getVar('ZIG_MCPU') if d.getVar('ZIG_MCPU') else ''} \

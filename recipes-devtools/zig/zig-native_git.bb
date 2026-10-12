@@ -13,6 +13,8 @@ DEPENDS = "zig-llvm-native python3-native zlib-native zstd-native"
 # but returns the SIG enum) that broke wasm32-emscripten builds.
 # Zig 0.16 statically links LLVM/Clang/LLD 21, supplied only by the private
 # zig-llvm-native dependency. Wrynose's ordinary LLVM 22 is not a substitute.
+# This is the fallback selected by ZIGVERSION = "0.16.0"; 0.17 is the default.
+PV = "0.16.0+git"
 SRCREV = "7056ba9a5c750305726be862a51ff18e2318c138"
 SRC_URI = "git://codeberg.org/ziglang/zig.git;protocol=https;nobranch=1 \
            file://0001-fix-zig-wasm2c-path.patch \

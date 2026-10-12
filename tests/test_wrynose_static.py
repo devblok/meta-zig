@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Focused migration gate; does not import or invoke any Yocto tooling.
 
-Optional source tests use LLVM21_ARCHIVE and ZIG_SOURCE_GIT (read-only).
+Optional source tests use LLVM21_ARCHIVE and ZIG_SOURCE_GIT for Zig 0.16,
+and ZIG017_ARCHIVE (plus LLVM22_SOURCE) for Zig 0.17 (all read-only).
 CMake tests configure synthetic projects with mock libraries, never compile.
 All generated files live in disposable directories inside this worktree.
 """
@@ -21,6 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 ZIG_REV = "7056ba9a5c750305726be862a51ff18e2318c138"
 LLVM_RECIPE = ROOT / "recipes-devtools/zig-llvm/zig-llvm-native_21.1.8.bb"
 ZIG_RECIPE = ROOT / "recipes-devtools/zig/zig-native_git.bb"
+ZIG017_RECIPE = ROOT / "recipes-devtools/zig/zig-native_0.17.0.bb"
+ZIG017_SHA256 = "b6c7f1728f043700d6529bac980800792f824256a9d2f1839b3d62beed0b8abd"
+LLVM_BBAPPEND = ROOT / "recipes-devtools/llvm/llvm_git.bbappend"
+CORE = ROOT.parent / "openembedded-core/meta"
+ZIG_LICENSE_MD5 = "d934d7758eb646c9c6a2162d88427689"
 PRIVATE_PATHS = {
     "prefix": "${ZIG_LLVM_PREFIX}",
     "exec_prefix": "${prefix}",
@@ -50,6 +56,28 @@ def run(*args, cwd=ROOT, check=True):
                           timeout=60)
 
 
+def recipe_patches(recipe):
+    """Resolve file:// patches like FILESPATH: ${BP} directory, then files/.
+
+    BPN drops the -native suffix (SPECIAL_PKGSUFFIX), so ${BP} of
+    zig-native_0.17.0.bb is zig-0.17.0.
+    """
+    text = recipe.read_text()
+    name, _, version = recipe.stem.partition("_")
+    bp = recipe.parent / (name.removesuffix("-native") + "-" + version)
+    found = []
+    for filename in re.findall(r"file://([^;\s\"]+\.patch)", text):
+        candidates = [bp / filename, recipe.parent / "files" / filename]
+        found.append(next((p for p in candidates if p.is_file()), candidates[-1]))
+    return found
+
+
+def strict_status_re():
+    qa = (CORE.parent / "meta/lib/oe/qa.py").read_text()
+    pattern = re.search(r'strict_status_re = re\.compile\(r"([^"]+)"', qa).group(1)
+    return re.compile(pattern, re.MULTILINE)
+
+
 def patch_files(text):
     return re.findall(r"^--- a/(.+)$", text, re.M)
 
@@ -69,13 +97,18 @@ class MetadataTests(unittest.TestCase):
         discovered = sorted(Path(p).relative_to(ROOT).as_posix()
                             for pattern in patterns for p in glob.glob(pattern))
         self.assertEqual(discovered, [
+            "recipes-devtools/llvm/llvm_git.bbappend",
             "recipes-devtools/zig-llvm/zig-llvm-native_21.1.8.bb",
+            "recipes-devtools/zig/zig-native_0.17.0.bb",
             "recipes-devtools/zig/zig-native_git.bb",
             "recipes-examples/hello-zig/hello-zig_1.0.bb",
         ])
+        # The bbappend's target must exist in OE-Core under the same name.
+        self.assertTrue((CORE / "recipes-devtools/clang/llvm_git.bb").is_file())
         self.assertIn('LAYERSERIES_COMPAT_zig = "wrynose"', conf)
         self.assertIn('LAYERDEPENDS_zig = "core clang-layer"', conf)
-        self.assertNotIn("PREFERRED_VERSION_", conf)
+        self.assertEqual(re.findall(r"^PREFERRED_\w+.*$", conf, re.M),
+                         ['PREFERRED_VERSION_zig-native ??= "${ZIGVERSION}%"'])
         for relative in discovered:
             text = (ROOT / relative).read_text()
             self.assertNotRegex(text, r"(?m)^(require|include|PROVIDES|BBCLASSEXTEND|BPN|PN)\s")
@@ -91,11 +124,119 @@ class MetadataTests(unittest.TestCase):
                     candidates += [core / d / (name + ".bbclass")
                                    for d in ("classes", "classes-recipe", "classes-global")]
                     self.assertTrue(any(p.is_file() for p in candidates), name)
-            for filename in re.findall(r"file://([^;\s\"]+\.patch)", text):
-                patch = ROOT / relative
-                patch = patch.parent / "files" / filename
-                self.assertTrue(patch.is_file(), patch)
-                self.assertIn("Upstream-Status:", patch.read_text())
+            if relative.endswith(".bb"):
+                for patch in recipe_patches(ROOT / relative):
+                    self.assertTrue(patch.is_file(), patch)
+                    self.assertEqual(len(strict_status_re().findall(patch.read_text())), 1, patch)
+
+    def test_version_selection(self):
+        conf = (ROOT / "conf/layer.conf").read_text()
+        self.assertIn('ZIGVERSION ??= "0.17.0"', conf)
+        for name, value in (("MAJOR", "0"), ("MINOR", "17"), ("PATCH", "0")):
+            self.assertIn(f'ZIG_{name}_VER ??= "{value}"', conf)
+        self.assertEqual(re.findall(r'^PV = "([^"]+)"$', ZIG_RECIPE.read_text(), re.M),
+                         ["0.16.0+git"])
+        self.assertNotRegex(ZIG017_RECIPE.read_text(), r"(?m)^PV\s")
+        # PREFERRED_VERSION's trailing % is a prefix match on PV.
+        versions = {"0.16.0+git": ZIG_RECIPE, "0.17.0": ZIG017_RECIPE}
+        for zigversion, recipe in (("0.17.0", ZIG017_RECIPE), ("0.16.0", ZIG_RECIPE)):
+            selected = [r for pv, r in versions.items() if pv.startswith(zigversion)]
+            self.assertEqual(selected, [recipe])
+
+    def test_patch_lookup_matches_oe_filespath(self):
+        # recipe_patches() models these OE-Core definitions.
+        conf = (CORE / "conf/bitbake.conf").read_text()
+        suffixes = re.search(r'^SPECIAL_PKGSUFFIX = "([^"]+)"', conf, re.M)[1].split()
+        self.assertIn("-native", suffixes)
+        self.assertIn("prune_suffix(d.getVar('PN'), d.getVar('SPECIAL_PKGSUFFIX')", conf)
+        self.assertIn('BP = "${BPN}-${PV}"', conf)
+        base = (CORE / "classes-global/base.bbclass").read_text()
+        self.assertIn('FILESPATH = "${@base_set_filespath(["${FILE_DIRNAME}/${BP}", '
+                      '"${FILE_DIRNAME}/${BPN}", "${FILE_DIRNAME}/files"], d)}"', base)
+        self.assertEqual([p.relative_to(ROOT).as_posix() for p in recipe_patches(ZIG017_RECIPE)], [
+            "recipes-devtools/zig/files/0001-fix-zig-wasm2c-path.patch",
+            "recipes-devtools/zig/zig-0.17.0/0002-cmake-honor-explicit-llvm-config.patch",
+        ])
+        for patch in recipe_patches(ZIG017_RECIPE) + recipe_patches(ZIG_RECIPE):
+            self.assertTrue(patch.is_file(), patch)
+
+    def test_zig017_recipe_uses_oe_core_llvm(self):
+        text = ZIG017_RECIPE.read_text()
+        uris = re.search(r'SRC_URI = "([^"]+)"', text).group(1).replace("\\", " ").split()
+        self.assertEqual(uris, [
+            "https://ziglang.org/download/${PV}/zig-${PV}.tar.xz",
+            "file://0001-fix-zig-wasm2c-path.patch",
+            "file://0002-cmake-honor-explicit-llvm-config.patch",
+        ])
+        self.assertIn(f'SRC_URI[sha256sum] = "{ZIG017_SHA256}"', text)
+        self.assertIn(f"file://LICENSE;md5={ZIG_LICENSE_MD5}", text)
+        self.assertIn('S = "${UNPACKDIR}/zig-${PV}"', text)
+        depends = re.search(r'^DEPENDS = "([^"]+)"$', text, re.M).group(1).split()
+        self.assertEqual(sorted(depends), sorted((
+            "llvm-native", "clang-native", "lld-native", "libxml2-native",
+            "python3-native", "zlib-native", "zstd-native")))
+        self.assertNotIn("zig-llvm", text)
+        for flag in ("-DZIG_LLVM_CONFIG_EXECUTABLE='${STAGING_BINDIR_NATIVE}/llvm-config'",
+                     "-DZIG_USE_LLVM_CONFIG=ON", "-DZIG_STATIC_LLVM=ON",
+                     "-DZIG_STATIC_ZLIB=ON", "-DZIG_STATIC_ZSTD=ON",
+                     "-DZIG_TARGET_MCPU=baseline"):
+            self.assertIn(flag, text)
+        self.assertNotIn("ZIG_LLVM_PREFIX", text)
+        self.assertNotIn("ZIG_SHARED_LLVM", text)
+        # Both versions install the same native layout.
+        def install(value):
+            return [line for line in value[value.index("do_install()"):].splitlines()
+                    if line.strip()]
+        self.assertEqual(install(text), install(ZIG_RECIPE.read_text()))
+        # OE-Core provides LLVM/Clang/LLD 22 as native recipes with static
+        # archives installed (no LLVM_INSTALL_TOOLCHAIN_ONLY).
+        clang_dir = CORE / "recipes-devtools/clang"
+        self.assertIn('MAJOR_VER = "22"', (clang_dir / "common-clang.inc").read_text())
+        for recipe in ("llvm_git.bb", "clang_git.bb", "lld_git.bb"):
+            body = (clang_dir / recipe).read_text()
+            self.assertRegex(body, r'BBCLASSEXTEND = "[^"]*\bnative\b')
+            self.assertNotIn("LLVM_INSTALL_TOOLCHAIN_ONLY", body)
+            self.assertNotIn("BUILD_SHARED_LIBS=ON", body)
+
+    def test_llvm_native_backends_follow_zig_version(self):
+        text = LLVM_BBAPPEND.read_text()
+        core = (CORE / "recipes-devtools/clang/llvm_git.bb").read_text()
+        self.assertIn('LLVM_TARGETS_TO_BUILD ?= "', core)
+        self.assertIn("-DLLVM_TARGETS_TO_BUILD='${LLVM_TARGETS_TO_BUILD}'", core)
+        self.assertEqual(text.count("python () {"), 1)
+        body = text[text.index("python () {") + len("python () {"):text.rindex("}")]
+        source = "def anonymous(d):\n" + body
+        class Utils:
+            @staticmethod
+            def vercmp_string_op(a, b, op):
+                assert op == ">="
+                key = lambda v: [int(x) for x in re.findall(r"\d+", v)]
+                return key(a) >= key(b)
+        class Bb:
+            utils = Utils
+        class Data:
+            def __init__(self, **values):
+                self.values = values
+            def getVar(self, key):
+                return self.values.get(key)
+            def setVar(self, key, value):
+                self.values[key] = value
+        namespace = {"bb": Bb}
+        exec(compile(source, str(LLVM_BBAPPEND), "exec"), namespace)
+        default = "AArch64;ARM;BPF;Mips;PowerPC;RISCV;X86;LoongArch;"
+        for override, version, expected in (
+            ("class-native", "0.17.0", "all"),
+            ("class-native", "0.18.1", "all"),
+            ("class-native", "0.16.0", default),
+            ("class-native", None, default),
+            ("class-target", "0.17.0", default),
+            ("class-nativesdk", "0.17.0", default),
+        ):
+            with self.subTest(override=override, version=version):
+                data = Data(CLASSOVERRIDE=override, ZIGVERSION=version,
+                            LLVM_TARGETS_TO_BUILD=default)
+                namespace["anonymous"](data)
+                self.assertEqual(data.getVar("LLVM_TARGETS_TO_BUILD"), expected)
 
     def test_wrynose_dependency_and_task_interfaces(self):
         core = ROOT.parent / "openembedded-core/meta"
@@ -140,8 +281,10 @@ class MetadataTests(unittest.TestCase):
         def metadata(value):
             return [line for line in value.splitlines()
                     if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(metadata(text),
-                         metadata(original.replace("branch=0.16.x", "nobranch=1")))
+        # The explicit PV only lets PREFERRED_VERSION select this fallback.
+        expected = original.replace("branch=0.16.x", "nobranch=1").replace(
+            "\nSRCREV", '\nPV = "0.16.0+git"\nSRCREV', 1)
+        self.assertEqual(metadata(text), metadata(expected))
 
     def test_private_paths_and_source_conventions(self):
         llvm = LLVM_RECIPE.read_text()
@@ -171,6 +314,11 @@ class MetadataTests(unittest.TestCase):
         self.assertIn("inherit pkgconfig", cls)
         self.assertNotIn("export PKG_CONFIG", cls)
         self.assertIn("${@'-Dcpu=' + d.getVar('ZIG_MCPU')", cls)
+        # Zig 0.17's `zig build` rejects --global-cache-dir; both versions
+        # read the environment variable.
+        self.assertIn("\nexport ZIG_GLOBAL_CACHE_DIR\n", cls)
+        compile_ = cls[cls.index("zig_do_compile()"):cls.index("zig_do_install()")]
+        self.assertNotIn("--global-cache-dir", compile_)
 
     def test_deferred_native_install_paths(self):
         core = ROOT.parent / "openembedded-core/meta"
@@ -486,6 +634,138 @@ esac
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("Could not find", result.stdout)
             missing.touch()
+
+
+@unittest.skipUnless(os.environ.get("ZIG017_ARCHIVE"),
+                     "set ZIG017_ARCHIVE for the Zig 0.17 source/CMake gate")
+class Zig017SourceTests(unittest.TestCase):
+    """Zig 0.17 against OE-Core's ordinary native LLVM 22; mock CMake only."""
+
+    @classmethod
+    def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory(prefix=".migration-test-", dir=ROOT)
+        cls.addClassCleanup(temporary.cleanup)
+        cls.directory = Path(temporary.name)
+        archive = Path(os.environ["ZIG017_ARCHIVE"])
+        with archive.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        assert digest == ZIG017_SHA256
+        cls.zig = cls.directory / "zig"
+        cls.original_modules = {}
+        with tarfile.open(archive) as tar:
+            for path in ("CMakeLists.txt", "LICENSE", "cmake/Findllvm.cmake",
+                         "cmake/Findclang.cmake", "cmake/Findlld.cmake"):
+                data = tar.extractfile("zig-0.17.0/" + path).read().decode()
+                dest = cls.zig / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(data)
+                cls.original_modules[path] = data
+        cls.patches = recipe_patches(ZIG017_RECIPE)
+        for patch in cls.patches:
+            apply_patch(patch, cls.zig)
+
+    def test_source_license_and_patches(self):
+        self.assertEqual([p.relative_to(ROOT).as_posix() for p in self.patches], [
+            "recipes-devtools/zig/files/0001-fix-zig-wasm2c-path.patch",
+            "recipes-devtools/zig/zig-0.17.0/0002-cmake-honor-explicit-llvm-config.patch",
+        ])
+        self.assertEqual(hashlib.md5((self.zig / "LICENSE").read_bytes()).hexdigest(),
+                         ZIG_LICENSE_MD5)
+        cmake = (self.zig / "CMakeLists.txt").read_text()
+        self.assertIn("COMMAND $<TARGET_FILE:zig-wasm2c>", cmake)
+        self.assertIn("set(ZIG_VERSION_MINOR 17)", cmake)
+        llvm = self.original_modules["cmake/Findllvm.cmake"]
+        self.assertIn('VERSION_LESS 22 OR "${LLVM_CONFIG_VERSION}" VERSION_EQUAL 23', llvm)
+
+    @unittest.skipUnless(os.environ.get("LLVM22_SOURCE"), "set LLVM22_SOURCE")
+    def test_all_backends_equal_zig_requirements(self):
+        llvm = Path(os.environ["LLVM22_SOURCE"]) / "llvm/CMakeLists.txt"
+        all_targets = re.search(r"set\(LLVM_ALL_TARGETS\s+([^)]*)\)", llvm.read_text())[1].split()
+        required = re.search(r'set\(ZIG_LLVM_REQUIRED_TARGETS "([^"]+)"\)',
+                             self.original_modules["cmake/Findllvm.cmake"])[1].split(";")
+        self.assertEqual(sorted(all_targets), sorted(required))
+        self.assertEqual(len(required), 20)
+
+    def test_explicit_llvm_config_selection_and_failures(self):
+        native = self.directory / "native"
+        decoy = self.directory / "decoy"
+        for prefix in (native, decoy):
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "lib").mkdir()
+            for header in ("clang/Frontend/ASTUnit.h", "lld/Common/Driver.h", "llvm/IR/IRBuilder.h"):
+                dest = prefix / "include" / header
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.touch()
+        libraries = ["LLVMCore"]
+        for project in ("clang", "lld"):
+            libraries += re.findall(r"FIND_AND_ADD_\w+_LIB\((\w+)\)",
+                                    self.original_modules[f"cmake/Find{project}.cmake"])
+        for prefix in (native, decoy):
+            for library in libraries:
+                (prefix / "lib" / ("lib" + library + ".a")).touch()
+        targets = "AArch64 AMDGPU ARM AVR BPF Hexagon Lanai LoongArch Mips MSP430 NVPTX PowerPC RISCV SPIRV Sparc SystemZ VE WebAssembly X86 XCore"
+        def write_config(prefix, version, built_targets):
+            config = prefix / "bin/llvm-config"
+            config.write_text(f'''#!/bin/sh
+case "$1" in
+ --version) echo "{version}" ;;
+ --targets-built) echo "{built_targets}" ;;
+ --libs) echo "-lLLVMCore" ;;
+ --libfiles) echo "{prefix}/lib/libLLVMCore.a" ;;
+ --libdir) echo "{prefix}/lib" ;;
+ --includedir) echo "{prefix}/include" ;;
+ --system-libs) echo "-lrt -ldl -lm -lz -lzstd -lxml2" ;;
+ --shared-mode) echo static ;;
+ *) exit 1 ;;
+esac
+''')
+            config.chmod(0o755)
+            return config
+        # A complete LLVM 22 on PATH must never replace the explicit choice.
+        write_config(decoy, "22.1.8", targets)
+        script = self.directory / "CMakeLists.txt"
+        script.write_text(f'''cmake_minimum_required(VERSION 3.18)
+project(native_selection NONE)
+set(CMAKE_FIND_LIBRARY_PREFIXES lib)
+set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+list(PREPEND CMAKE_MODULE_PATH "{self.zig}/cmake")
+find_package(llvm REQUIRED)
+find_package(clang REQUIRED)
+find_package(lld REQUIRED)
+foreach(path ${{LLVM_INCLUDE_DIRS}} ${{CLANG_INCLUDE_DIRS}} ${{LLD_INCLUDE_DIRS}} ${{LLVM_LIBRARIES}} ${{CLANG_LIBRARIES}} ${{LLD_LIBRARIES}})
+  string(FIND "${{path}}" "{decoy}/" position)
+  if(position EQUAL 0)
+    message(FATAL_ERROR "selected PATH LLVM: ${{path}}")
+  endif()
+endforeach()
+''')
+        env = dict(os.environ, PATH=str(decoy / "bin") + os.pathsep + os.environ["PATH"])
+        def configure(case, version="22.1.8", built_targets=targets, explicit=True):
+            config = write_config(native, version, built_targets)
+            if not explicit:
+                config.unlink()
+            return subprocess.run(
+                ["cmake", "-S", str(self.directory), "-B", str(self.directory / case),
+                 "-DZIG_USE_LLVM_CONFIG=ON", "-DZIG_STATIC_LLVM=ON",
+                 "-DZIG_LLVM_CONFIG_EXECUTABLE=" + str(config)],
+                cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=60)
+        result = configure("valid")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        cache = (self.directory / "valid/CMakeCache.txt").read_text()
+        self.assertIn(f"LLD_LLDELF_LIB:FILEPATH={native}/lib/liblldELF.a", cache)
+        self.assertIn(f"CLANG_CLANGOPTIONS_LIB:FILEPATH={native}/lib/libclangOptions.a", cache)
+        for case, kwargs, message in (
+            ("llvm21", {"version": "21.1.8"}, "expected LLVM 22.x but found 21.1.8"),
+            ("llvm23", {"version": "23.1.0"}, "expected LLVM 22.x but found 23.1.0"),
+            ("missing-hexagon", {"built_targets": targets.replace(" Hexagon", "")},
+             "missing target Hexagon"),
+            ("missing-config", {"explicit": False}, "missing llvm-config"),
+        ):
+            with self.subTest(case=case):
+                result = configure(case, **kwargs)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stdout)
 
 
 if __name__ == "__main__":

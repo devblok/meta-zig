@@ -1,11 +1,52 @@
 # meta-zig — Wrynose migration
 
-This branch provides the pinned **Zig 0.16.x native compiler**, the existing
-`zig.bbclass` cross-build interface, and `hello-zig`. It declares Wrynose
+This branch provides the **Zig 0.17.0 native compiler** (default), the pinned
+**Zig 0.16.x** compiler as a fallback, the existing `zig.bbclass` cross-build
+interface, and `hello-zig`. It declares Wrynose
 compatibility as a **static-validated migration candidate**, not as a claim of
 successful Yocto builds or Pluto hardware qualification.
 
-## Toolchain boundary
+## Version selection
+
+`conf/layer.conf` sets `ZIGVERSION ??= "0.17.0"` and
+`PREFERRED_VERSION_zig-native ??= "${ZIGVERSION}%"`. Set
+`ZIGVERSION = "0.16.0"` (local.conf or distro) to select the 0.16 fallback
+recipe (`PV = "0.16.0+git"`) and its private LLVM 21.
+
+| Zig | Recipe | LLVM/Clang/LLD |
+| --- | --- | --- |
+| 0.17.0 (default) | `zig-native_0.17.0.bb` | OE-Core's ordinary `llvm-native`, `clang-native`, `lld-native` (22.1.8) |
+| 0.16.x | `zig-native_git.bb` | private `zig-llvm-native` 21.1.8 |
+
+## Zig 0.17: OE-Core LLVM 22
+
+Zig 0.17.0 requires LLVM 22.x, the release OE-Core Wrynose already builds for
+mesa, libclc and clang. Reusing it avoids a second LLVM build in images that
+need OE's LLVM anyway. The recipe fetches the ziglang.org release tarball
+(SHA256 `b6c7f1728f043700d6529bac980800792f824256a9d2f1839b3d62beed0b8abd`)
+and links LLVM, Clang and LLD statically:
+
+- `llvm-native` and `clang-native` install their static component archives
+  next to `libLLVM-22.so`/`libclang-cpp.so`, so `llvm-config --link-static`
+  works. `lld-native` (OE-Core `lld_git.bb`, not built by images otherwise)
+  supplies the static LLD libraries and headers.
+- Zig refuses an LLVM without every default backend. OE-Core's native list
+  lacks AVR, Hexagon, Lanai, MSP430, Sparc, SystemZ, VE, WebAssembly and
+  XCore, so `recipes-devtools/llvm/llvm_git.bbappend` sets
+  `LLVM_TARGETS_TO_BUILD = "all"` (LLVM 22's `LLVM_ALL_TARGETS`, identical to
+  Zig's required list) for the **native variant only**, and only while
+  `ZIGVERSION` is 0.17 or newer. Target and nativesdk LLVM are unchanged.
+  Enabling it rebuilds `llvm-native` and its dependents once.
+- Patch `0002-cmake-honor-explicit-llvm-config.patch` (0.17-only, in
+  `zig-0.17.0/`, the recipe's `${BP}`: `BPN` drops `-native`) makes Zig use
+  the native sysroot's `llvm-config` and fail instead of searching PATH.
+  Clang/LLD discovery is upstream's, hinted by that `llvm-config`'s library
+  directory.
+- `zig build` in 0.17 no longer accepts `--global-cache-dir`; `zig.bbclass`
+  now exports `ZIG_GLOBAL_CACHE_DIR` instead, which every Zig version reads.
+  Recipes that run `zig build` themselves must drop that flag too.
+
+## Zig 0.16 fallback: private LLVM 21
 
 Zig revision `7056ba9a5c750305726be862a51ff18e2318c138` is the preserved
 0.16.x-era Codeberg source pin and needs LLVM/Clang/LLD **21**. The recipe uses
@@ -130,6 +171,8 @@ Run the focused tests without any Yocto setup or commands:
 ```sh
 LLVM21_ARCHIVE=/path/to/llvm-project-21.1.8.src.tar.xz \
 ZIG_SOURCE_GIT=/path/to/cached/codeberg.org.ziglang.zig.git \
+ZIG017_ARCHIVE=/path/to/zig-0.17.0.tar.xz \
+LLVM22_SOURCE=/path/to/llvm-project-22.1.8.src \
 python3 tests/test_wrynose_static.py
 git diff --check
 zig fmt --check recipes-examples/hello-zig/files/*.zig
@@ -140,7 +183,15 @@ its current HEAD. Generated fixtures live in disposable directories inside
 this worktree. The full gate needs both source inputs: without them the
 source/CMake tests are explicitly skipped, not counted as qualification.
 
-All ten current cases passed with both source inputs supplied and no skips.
+All seventeen current cases passed with every source input supplied and no
+skips. The Zig 0.17 cases check the release checksum and license, zero-fuzz
+application of both patches, that LLVM 22's `LLVM_ALL_TARGETS` equals Zig's
+required backends, the version-gated native-only bbappend logic, and a mock
+CMake fixture that selects the explicit `llvm-config` over a complete LLVM 22
+on PATH and rejects LLVM 21, LLVM 23, a missing backend and a missing
+`llvm-config`. `hello-zig` was cross-built for aarch64 and ARM hard-float with
+the official x86_64 Zig 0.17.0 host binary outside the Yocto tree. Earlier
+0.16-only notes follow.
 The earlier seven-case gate missed the producer's deferred-inheritance path
 problem. A reported Zig configure failure and read-only producer artifacts
 showed LLVM installing into ordinary `usr/bin` while private-only staging
@@ -168,6 +219,10 @@ real LLVM exports/sstate relocation. These fixtures **do not compile or link
 LLVM or Zig**.
 
 ## Qualification still required
+
+For 0.17: the `llvm-native` rebuild with all backends, `lld-native`, and the
+static link of Zig against OE's MinSizeRel LLVM archives are unbuilt. Product
+Zig code (`specterd`, `fan-control`) has not been compiled with 0.17.
 
 No Yocto, BitBake, devtool, setup sourcing or other Yocto tooling was run for
 this migration. Actual parsing/signatures, LLVM21 and pinned Zig compilation,

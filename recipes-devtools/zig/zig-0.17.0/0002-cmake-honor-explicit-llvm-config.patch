@@ -1,0 +1,58 @@
+From: devblok <l.praninskas@gmail.com>
+Subject: [PATCH] cmake: Honor an explicit llvm-config executable
+
+Findllvm unconditionally clears the llvm-config cache entry and searches
+PATH. Accept an explicit executable and fail instead of falling back to
+another LLVM when it is missing, has the wrong version or lacks a
+backend. OpenEmbedded passes the native sysroot's llvm-config so the
+build never picks up a host LLVM.
+
+Clang and LLD discovery is unchanged: both finders hint the directories
+reported by the selected llvm-config, where OE stages them.
+
+Upstream-Status: Inappropriate [OE native toolchain selection]
+---
+
+--- a/cmake/Findllvm.cmake
++++ b/cmake/Findllvm.cmake
+@@ -12,17 +12,29 @@
+ if(ZIG_USE_LLVM_CONFIG)
+   set(LLVM_CONFIG_ERROR_MESSAGES "")
+   while(1)
+-    # If this variable is not unset, the same result is returned even though
+-    # the ignore list has changed, causing the configure process to not
+-    # terminate when the right LLVM version is not found.
+-    unset(LLVM_CONFIG_EXE CACHE)
+-    find_program(LLVM_CONFIG_EXE
+-        NAMES llvm-config-22 llvm-config-22.0 llvm-config220 llvm-config22 llvm-config NAMES_PER_DIR
+-        PATHS
+-            "/mingw64/bin"
+-            "/c/msys64/mingw64/bin"
+-            "c:/msys64/mingw64/bin"
+-            "C:/Libraries/llvm-22.0.0/bin")
++    if(ZIG_LLVM_CONFIG_EXECUTABLE)
++      # An explicit toolchain must fail instead of searching another prefix.
++      if(NOT LLVM_CONFIG_ERROR_MESSAGES STREQUAL "")
++        list(JOIN LLVM_CONFIG_ERROR_MESSAGES "\n" LLVM_CONFIG_ERROR_MESSAGE)
++        message(FATAL_ERROR ${LLVM_CONFIG_ERROR_MESSAGE})
++      endif()
++      if(NOT EXISTS "${ZIG_LLVM_CONFIG_EXECUTABLE}")
++        message(FATAL_ERROR "missing llvm-config: ${ZIG_LLVM_CONFIG_EXECUTABLE}")
++      endif()
++      set(LLVM_CONFIG_EXE "${ZIG_LLVM_CONFIG_EXECUTABLE}")
++    else()
++      # If this variable is not unset, the same result is returned even though
++      # the ignore list has changed, causing the configure process to not
++      # terminate when the right LLVM version is not found.
++      unset(LLVM_CONFIG_EXE CACHE)
++      find_program(LLVM_CONFIG_EXE
++          NAMES llvm-config-22 llvm-config-22.0 llvm-config220 llvm-config22 llvm-config NAMES_PER_DIR
++          PATHS
++              "/mingw64/bin"
++              "/c/msys64/mingw64/bin"
++              "c:/msys64/mingw64/bin"
++              "C:/Libraries/llvm-22.0.0/bin")
++    endif()
+ 
+     if ("${LLVM_CONFIG_EXE}" STREQUAL "LLVM_CONFIG_EXE-NOTFOUND")
+       if (NOT LLVM_CONFIG_ERROR_MESSAGES STREQUAL "")
